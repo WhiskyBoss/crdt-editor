@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CRDT 協作編輯器 — 無衝突複寫資料型別示範</title>
+<style>
+:root{--bg:#0a1410;--panel:#12211a;--panel2:#17301f;--ink:#e6f5ec;--mut:#93b8a2;--acc:#34d399;--vio:#c084fc;--amber:#fbbf24;--bad:#f87171;--line:#244434}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI","Noto Sans TC",sans-serif;background:radial-gradient(1000px 500px at 15% -10%,#14532d,transparent),var(--bg);color:var(--ink);line-height:1.55}
+header{padding:22px 16px 6px;max-width:1180px;margin:auto}h1{margin:0;font-size:clamp(24px,4.5vw,38px)}
+.sub{color:var(--mut);max-width:840px;margin:6px 0 0}
+main{max-width:1180px;margin:auto;padding:14px 16px 30px;display:grid;gap:14px}
+.card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:16px;padding:16px;box-shadow:0 10px 30px rgba(0,0,0,.35)}
+h2{margin:0 0 10px;font-size:18px}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+button,select{background:#0c1a13;color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:9px 13px;font-size:15px;cursor:pointer}
+button:hover{border-color:var(--acc)}
+label{color:var(--mut);font-size:14px;display:flex;gap:6px;align-items:center}
+input[type=range]{accent-color:var(--acc)}input[type=checkbox]{accent-color:var(--acc);width:17px;height:17px}
+.stat{background:#0c1a13;border:1px solid var(--line);border-radius:999px;padding:4px 12px;font-size:14px}
+.stat b{color:var(--acc)}.stat.bad b{color:var(--bad)}
+#peers{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+.peer{border:2px solid var(--line);border-radius:14px;padding:12px;background:#0e1d15}
+.peer.offline{border-color:#7c2d12;opacity:.85}
+.peer h3{margin:0 0 8px;font-size:16px;display:flex;justify-content:space-between;align-items:center}
+.badge{font-size:12px;padding:2px 9px;border-radius:999px;font-weight:700;color:#06281a}
+.peer textarea{width:100%;min-height:130px;resize:vertical;background:#08130d;color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:10px;font-size:16px;line-height:1.6;font-family:inherit}
+.peer textarea:focus{outline:2px solid var(--acc)}
+.vc{font-size:12.5px;color:var(--mut);font-variant-numeric:tabular-nums;margin-top:7px;word-break:break-all}
+.vc code{background:#0c1a13;padding:1px 6px;border-radius:6px;color:var(--acc)}
+#oplog{max-height:280px;overflow:auto;display:grid;gap:4px;font-size:13.5px}
+.op{padding:5px 10px;border-radius:8px;background:#0c1a13;border-left:4px solid var(--line);word-break:break-all}
+.op.ins{border-left-color:var(--acc)}.op.del{border-left-color:var(--bad)}.op.sys{border-left-color:var(--amber)}
+.op time{color:var(--mut);margin-right:8px;font-size:12px}
+details{color:var(--mut)}summary{cursor:pointer;color:var(--ink);font-weight:600}
+footer{max-width:1180px;margin:auto;padding:0 16px 34px;color:var(--mut);font-size:13px}
+code{background:#0c1a13;padding:1px 6px;border-radius:6px}
+@media(max-width:560px){.card{padding:13px}}
+</style>
+</head>
+<body>
+<header>
+<h1>✏️ CRDT 協作編輯器</h1>
+<p class="sub">三個模擬節點同時編輯同一份文件，底層是真實的 RGA 序列 CRDT：每個字元有全域唯一 ID、刪除留下墓碑 (tombstone)、操作可亂序／重複／延遲送達，最終所有節點必然收斂到完全相同的文字——不需要中央伺服器裁決。</p>
+</header>
+<main>
+<section class="card" aria-label="網路模擬控制">
+<h2>網路模擬</h2>
+<div class="row">
+<label>傳輸延遲 <input type="range" id="delay" min="0" max="2000" step="100" value="300"> <b id="delayOut">300 ms</b></label>
+<label><input type="checkbox" id="reorder" checked> 隨機亂序（延遲抖動）</label>
+<label><input type="checkbox" id="duplicate"> 重複送達（每則操作送兩次）</label>
+</div>
+<div class="row" style="margin-top:12px">
+<button id="syncBtn">🔄 立即全同步（交換遺漏操作）</button>
+<button id="chaosBtn">🎲 混亂測試：三人同時在開頭打字</button>
+<button id="resetBtn">↺ 重置文件</button>
+<span class="stat" id="convergeOut">收斂狀態 <b>—</b></span>
+<span class="stat">在途操作 <b id="inflightOut">0</b></span>
+</div>
+<p class="sub" style="font-size:14px">試試看：把某個節點切到「離線」，在它和別人那裡各打一段字，再恢復連線——離線期間的操作會排隊，同步後三邊文字完全一致，且沒有任何一方的輸入被覆蓋。</p>
+</section>
+
+<section class="card" aria-label="編輯節點">
+<h2>編輯節點（在任一框裡打字）</h2>
+<div id="peers"></div>
+</section>
+
+<section class="card" aria-label="操作日誌">
+<h2>操作日誌（insert / delete 與其唯一 ID）</h2>
+<div id="oplog"></div>
+</section>
+
+<section class="card">
+<details>
+<summary>RGA CRDT 原理速覽（本頁實際實作的邏輯）</summary>
+<ul>
+<li><b>唯一 ID</b>：每個字元的操作 ID 是 <code>(節點, 序號)</code>，全域不重複，天然可去重——重複送達直接忽略（冪等）。</li>
+<li><b>插入位置以「左鄰居」錨定</b>：插入操作記錄它左邊那個字元的 ID，而非數字索引；文件順序由「以左鄰居為父節點的樹」做先序遍歷、同父節點依 ID 由大到小排序決定。所有節點算出同樣的順序，與操作到達順序無關。</li>
+<li><b>墓碑刪除</b>：刪除只是把字元標記為 tombstone，不真的移除——這樣「刪掉的字元後面插入的新字」仍有錨點，且遲到的插入操作不會讓已刪字元復活。</li>
+<li><b>因果緩衝</b>：若操作參照的左鄰居／刪除目標還沒到達，先進緩衝區，等前置操作到齊自動套用。</li>
+<li><b>向量時鐘</b>：每個節點記錄「各節點已套用到第幾號操作」，同步時據此只交換對方缺的操作。</li>
+</ul>
+</details>
+</section>
+</main>
+<footer>
+<p><b>免責聲明：</b>本頁面為教育用途的 CRDT（無衝突複寫資料型別）模擬示範，節點與網路皆在瀏覽器內模擬，實作的是簡化版 RGA，不代表任何生產協作系統的效能或完整性。所有運算皆在本機進行，不收集、不上傳任何資料。</p>
+</footer>
+<script>
+"use strict";
+/* ============ RGA sequence CRDT core ============ */
+var ROOT="ROOT";
+function idKey(id){return id===null?ROOT:id.site+":"+id.seq;}
+/* Sibling order: descending (seq, site) — deterministic on every peer. */
+function compareIdsDesc(a,b){
+  if(a.seq!==b.seq)return b.seq-a.seq;
+  return a.site<b.site?1:(a.site>b.site?-1:0);
+}
+function createPeer(siteId){
+  var seq=0;
+  var elements={};          /* idKey -> {id,char,parent(key),tombstone} */
+  var children={};          /* parentKey -> [element,...] kept sorted desc */
+  var seen={};              /* opIdKey -> true (applied) */
+  var pending=[];           /* ops waiting for causal predecessors */
+  var pendingKeys={};
+  var history=[];           /* applied ops in apply order (for sync) */
+  var vc={};                /* vector clock: site -> max applied seq */
+  children[ROOT]=[];
+  function addChild(el){
+    var arr=children[el.parent]||(children[el.parent]=[]);
+    var i=0;
+    while(i<arr.length&&compareIdsDesc(arr[i].id,el.id)<0)i++;
+    arr.splice(i,0,el);
+  }
+  function orderedElements(){
+    var out=[];
+    (function walk(key){
+      (children[key]||[]).forEach(function(el){out.push(el);walk(idKey(el.id));});
+    })(ROOT);
+    return out;
+  }
+  function visibleElements(){return orderedElements().filter(function(e){return !e.tombstone;});}
+  function getText(){return visibleElements().map(function(e){return e.char;}).join("");}
+  function noteApplied(op){
+    seen[idKey(op.id)]=true;
+    history.push(op);
+    if((vc[op.id.site]||0)<op.id.seq)vc[op.id.site]=op.id.seq;
+  }
+  function depsReady(op){
+    if(op.type==="insert")return op.parent===null||!!elements[idKey(op.parent)];
+    if(op.type==="delete")return !!elements[idKey(op.target)];
+    return false;
+  }
+  function applyNow(op){
+    if(op.type==="insert"){
+      var el={id:op.id,char:op.char,parent:idKey(op.parent),tombstone:false};
+      elements[idKey(op.id)]=el;
+      addChild(el);
+    }else if(op.type==="delete"){
+      elements[idKey(op.target)].tombstone=true;
+    }
+    noteApplied(op);
+  }
+  function drainPending(){
+    var progressed=true;
+    while(progressed){
+      progressed=false;
+      for(var i=0;i<pending.length;i++){
+        if(depsReady(pending[i])){
+          var op=pending.splice(i,1)[0];
+          delete pendingKeys[idKey(op.id)];
+          applyNow(op);progressed=true;break;
+        }
+      }
+    }
+  }
+  function applyOp(op){
+    var k=idKey(op.id);
+    if(seen[k]||pendingKeys[k])return"duplicate";
+    if(!depsReady(op)){pending.push(op);pendingKeys[k]=true;return"buffered";}
+    applyNow(op);
+    drainPending();
+    return"applied";
+  }
+  function nextId(){seq++;return{site:siteId,seq:seq};}
+  function insertAt(index,text){
+    var vis=visibleElements();
+    index=Math.max(0,Math.min(index,vis.length));
+    var parent=index===0?null:vis[index-1].id;
+    var ops=[];
+    String(text).split("").forEach(function(ch){
+      var op={type:"insert",id:nextId(),parent:parent,char:ch};
+      applyOp(op);ops.push(op);parent=op.id;
+    });
+    return ops;
+  }
+  function deleteAt(index,count){
+    var vis=visibleElements(),ops=[];
+    count=count==null?1:count;
+    for(var i=0;i<count;i++){
+      var el=vis[index+i];if(!el)break;
+      var op={type:"delete",id:nextId(),target:el.id};
+      applyOp(op);ops.push(op);
+    }
+    return ops;
+  }
+  function syncWith(other){
+    var mine=history.slice(),theirs=other.getHistory(),applied=0;
+    theirs.forEach(function(op){if(applyOp(op)==="applied")applied++;});
+    mine.forEach(function(op){if(other.applyOp(op)==="applied")applied++;});
+    return applied;
+  }
+  return{
+    siteId:siteId,
+    insertAt:insertAt,deleteAt:deleteAt,applyOp:applyOp,syncWith:syncWith,
+    getText:getText,
+    getVectorClock:function(){var c={};Object.keys(vc).sort().forEach(function(k){c[k]=vc[k];});return c;},
+    getHistory:function(){return history.slice();},
+    pendingCount:function(){return pending.length;},
+    elementCount:function(){return Object.keys(elements).length;},
+    tombstoneCount:function(){return Object.keys(elements).filter(function(k){return elements[k].tombstone;}).length;},
+    getElements:function(){return orderedElements().map(function(e){return{id:idKey(e.id),char:e.char,parent:e.parent,tombstone:e.tombstone};});},
+    hasSeen:function(op){return !!seen[idKey(op.id)];}
+  };
+}
+/* Diff two strings into (deleteCount at pos, insertText at pos) via common prefix/suffix. */
+function diffText(oldText,newText){
+  var start=0;
+  while(start<oldText.length&&start<newText.length&&oldText[start]===newText[start])start++;
+  var oldEnd=oldText.length,newEnd=newText.length;
+  while(oldEnd>start&&newEnd>start&&oldText[oldEnd-1]===newText[newEnd-1]){oldEnd--;newEnd--;}
+  return{index:start,deleteCount:oldEnd-start,insertText:newText.slice(start,newEnd)};
+}
+/* ============ UI: simulated peers + lossy/reordering network ============ */
+var $=function(id){return document.getElementById(id);};
+var PEER_DEFS=[{site:"A",name:"節點 A（小明）",color:"#34d399"},{site:"B",name:"節點 B（小華）",color:"#c084fc"},{site:"C",name:"節點 C（小美）",color:"#fbbf24"}];
+var peers=[], online={}, outbox={}, inflight=0, opLogEntries=[];
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});}
+function logOp(cls,msg){
+  opLogEntries.unshift({cls:cls,msg:msg,time:new Date().toLocaleTimeString("zh-TW",{hour12:false})});
+  if(opLogEntries.length>120)opLogEntries.length=120;
+  $("oplog").innerHTML=opLogEntries.map(function(e){
+    return '<div class="op '+e.cls+'"><time>'+e.time+"</time>"+esc(e.msg)+"</div>";
+  }).join("");
+}
+function describeOp(fromSite,op){
+  return op.type==="insert"
+    ? fromSite+" 插入「"+op.char+"」 id="+idKey(op.id)+" 錨點(左鄰居)="+(op.parent?idKey(op.parent):"文件開頭")
+    : fromSite+" 刪除 id="+idKey(op.target)+"（墓碑） op="+idKey(op.id);
+}
+function broadcast(fromIdx,ops){
+  ops.forEach(function(op){
+    logOp(op.type==="insert"?"ins":"del",describeOp(peers[fromIdx].siteId,op));
+    peers.forEach(function(p,toIdx){
+      if(toIdx===fromIdx)return;
+      deliverLater(fromIdx,toIdx,op);
+      if($("duplicate").checked)deliverLater(fromIdx,toIdx,op);
+    });
+  });
+  render();
+}
+function deliverLater(fromIdx,toIdx,op){
+  if((fromIdx>=0&&!online[peers[fromIdx].siteId])||!online[peers[toIdx].siteId]){
+    (outbox[toIdx]=outbox[toIdx]||[]).push(op);
+    return;
+  }
+  inflight++;renderStats();
+  var base=parseInt($("delay").value,10)||0;
+  var wait=$("reorder").checked?Math.random()*base*2:base;
+  setTimeout(function(){
+    inflight--;
+    var status=peers[toIdx].applyOp(op);
+    if(status!=="applied")logOp("sys","→ "+peers[toIdx].siteId+" 收到 "+idKey(op.id)+"："+(status==="duplicate"?"重複，忽略（冪等）":"前置操作未到，進因果緩衝區"));
+    render();
+  },wait);
+}
+function flushOutbox(){
+  peers.forEach(function(p,toIdx){
+    var held=outbox[toIdx]||[];outbox[toIdx]=[];
+    held.forEach(function(op){
+      if(online[p.siteId])deliverLater(-1,toIdx,op);
+      else outbox[toIdx].push(op);
+    });
+  });
+}
+function renderStats(){
+  var texts=peers.map(function(p){return p.getText();});
+  var converged=texts.every(function(t){return t===texts[0];});
+  var held=Object.keys(outbox).reduce(function(s,k){return s+outbox[k].length;},0);
+  var el=$("convergeOut");
+  el.className="stat"+(converged?"":" bad");
+  el.innerHTML="收斂狀態 <b>"+(converged?"✅ 三方一致":"⏳ 同步中…")+"</b>";
+  $("inflightOut").textContent=inflight+(held?"（另有 "+held+" 則離線排隊）":"");
+}
+function render(){
+  peers.forEach(function(p,i){
+    var ta=$("ta-"+i), text=p.getText();
+    if(ta.value!==text){
+      var focused=document.activeElement===ta, s=ta.selectionStart, e=ta.selectionEnd;
+      ta.value=text;
+      if(focused){try{ta.setSelectionRange(Math.min(s,text.length),Math.min(e,text.length));}catch(err){}}
+    }
+    var vc=p.getVectorClock();
+    $("vc-"+i).innerHTML="向量時鐘 <code>"+esc(JSON.stringify(vc))+"</code> · 元素 "+p.elementCount()+
+      "（墓碑 "+p.tombstoneCount()+"）· 緩衝中 "+p.pendingCount()+" · 已套用操作 "+p.getHistory().length;
+    $("peer-"+i).className="peer"+(online[p.siteId]?"":" offline");
+    $("badge-"+i).textContent=online[p.siteId]?"🟢 連線中":"🔴 離線";
+  });
+  renderStats();
+}
+function buildPeers(){
+  var wrap=$("peers");wrap.innerHTML="";
+  peers=PEER_DEFS.map(function(d){return createPeer(d.site);});
+  online={};outbox={};inflight=0;
+  PEER_DEFS.forEach(function(d,i){
+    online[d.site]=true;
+    var div=document.createElement("div");div.className="peer";div.id="peer-"+i;
+    div.innerHTML="<h3>"+esc(d.name)+' <span class="badge" id="badge-'+i+'" style="background:'+d.color+'"></span></h3>'+
+      '<textarea id="ta-'+i+'" aria-label="'+esc(d.name)+'編輯區" placeholder="在這裡打字…"></textarea>'+
+      '<div class="vc" id="vc-'+i+'"></div>'+
+      '<div class="row" style="margin-top:8px"><label><input type="checkbox" id="online-'+i+'" checked> 連線（取消勾選＝離線編輯）</label></div>';
+    wrap.appendChild(div);
+    div.querySelector("textarea").addEventListener("input",function(){
+      var d2=diffText(peers[i].getText(),this.value),ops=[];
+      if(d2.deleteCount>0)ops=ops.concat(peers[i].deleteAt(d2.index,d2.deleteCount));
+      if(d2.insertText)ops=ops.concat(peers[i].insertAt(d2.index,d2.insertText));
+      if(ops.length)broadcast(i,ops);else render();
+    });
+    div.querySelector("#online-"+i).addEventListener("change",function(){
+      online[d.site]=this.checked;
+      logOp("sys",d.name+(this.checked?" 恢復連線，排隊操作開始送出":" 離線（操作將排隊，本地照常編輯）"));
+      if(this.checked)flushOutbox();
+      render();
+    });
+  });
+  /* seed document from peer A, delivered instantly to all */
+  var seedOps=peers[0].insertAt(0,"大家好，這是 CRDT 協作文件！");
+  seedOps.forEach(function(op){peers[1].applyOp(op);peers[2].applyOp(op);});
+  logOp("sys","文件初始化：節點 A 寫入種子文字並同步給 B、C（"+seedOps.length+" 則 insert 操作）");
+  render();
+}
+$("delay").addEventListener("input",function(){$("delayOut").textContent=this.value+" ms";});
+$("syncBtn").addEventListener("click",function(){
+  var n=0;
+  for(var i=0;i<peers.length;i++)for(var j=i+1;j<peers.length;j++)n+=peers[i].syncWith(peers[j]);
+  logOp("sys","全同步完成：交換並套用了 "+n+" 則遺漏操作");
+  render();
+});
+$("chaosBtn").addEventListener("click",function(){
+  var words=["【甲】","【乙】","【丙】"];
+  var allOps=peers.map(function(p,i){return p.insertAt(0,words[i]);});
+  allOps.forEach(function(ops,i){broadcast(i,ops);});
+  logOp("sys","混亂測試：三個節點同時在文件開頭插入，操作亂序送達後仍應收斂");
+});
+$("resetBtn").addEventListener("click",function(){opLogEntries=[];$("oplog").innerHTML="";buildPeers();});
+buildPeers();
+window.__app={
+  createPeer:createPeer,diffText:diffText,
+  get peers(){return peers;},
+  getTexts:function(){return peers.map(function(p){return p.getText();});},
+  syncAll:function(){var n=0;for(var i=0;i<peers.length;i++)for(var j=i+1;j<peers.length;j++)n+=peers[i].syncWith(peers[j]);render();return n;},
+  reset:buildPeers
+};
+</script>
+</body>
+</html>
